@@ -34,11 +34,13 @@ type Config struct {
 	SysRoot  string
 	PSS      bool
 	Cgroup   string
+	Rank     string
 }
 type Pressure struct {
 	Some10, Some60, Some300, Full10, Full60, Full300 float64
 	SomeTotal, FullTotal                             uint64
 	Available                                        bool
+	FullAvailable                                    bool
 }
 type VM struct {
 	Values map[string]uint64
@@ -46,6 +48,7 @@ type VM struct {
 }
 type Process struct {
 	PID          int
+	StartTicks   uint64
 	Name         string
 	RSS          uint64
 	Swap         uint64
@@ -55,6 +58,9 @@ type Process struct {
 	PSSAvailable bool
 }
 type Sample struct {
+	BootID       string            `json:"boot_id,omitempty"`
+	Coverage     map[string]string `json:"coverage"`
+	Limits       map[string]string `json:"cgroup_limit_states,omitempty"`
 	Nodes        []Node            `json:"numa,omitempty"`
 	Buddy        []Buddy           `json:"buddy,omitempty"`
 	Groups       map[string]uint64 `json:"cgroup,omitempty"`
@@ -145,19 +151,31 @@ func pressure(path string) Pressure {
 		}
 		values := map[string]float64{}
 		var total uint64
+		totalOK := false
 		for _, x := range line[1:] {
 			kv := strings.SplitN(x, "=", 2)
 			if len(kv) == 2 {
 				if kv[0] == "total" {
-					total, _ = strconv.ParseUint(kv[1], 10, 64)
+					var err error
+					total, err = strconv.ParseUint(kv[1], 10, 64)
+					totalOK = err == nil
 					continue
 				}
 				v, err := strconv.ParseFloat(kv[1], 64)
-				if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+				if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 100 {
 					continue
 				}
 				values[kv[0]] = v
 			}
+		}
+		if !totalOK || len(values) < 3 {
+			continue
+		}
+		_, a := values["avg10"]
+		_, b := values["avg60"]
+		_, c := values["avg300"]
+		if !a || !b || !c {
+			continue
 		}
 		if line[0] == "some" {
 			p.Some10 = values["avg10"]
@@ -167,6 +185,7 @@ func pressure(path string) Pressure {
 			p.Available = true
 		}
 		if line[0] == "full" {
+			p.FullAvailable = true
 			p.Full10 = values["avg10"]
 			p.Full60 = values["avg60"]
 			p.Full300 = values["avg300"]
@@ -194,11 +213,21 @@ func sample(cfg Config) (Sample, error) {
 	if e != nil {
 		return Sample{}, e
 	}
-	v, _ := readMap(rootPath(cfg.ProcRoot, "vmstat"), 1)
+	v, vmErr := readMap(rootPath(cfg.ProcRoot, "vmstat"), 1)
 	if v == nil {
 		v = map[string]uint64{}
 	}
 	s := Sample{At: time.Now(), Total: get(m, "MemTotal"), Free: get(m, "MemFree"), Available: get(m, "MemAvailable"), Buffers: get(m, "Buffers"), Slab: get(m, "Slab"), SReclaimable: get(m, "SReclaimable"), SUnreclaim: get(m, "SUnreclaim"), Anon: get(m, "AnonPages"), Mapped: get(m, "Mapped"), Shmem: get(m, "Shmem"), Dirty: get(m, "Dirty"), Writeback: get(m, "Writeback"), SwapTotal: get(m, "SwapTotal"), SwapFree: get(m, "SwapFree"), Commit: get(m, "Committed_AS"), CommitLimit: get(m, "CommitLimit"), HugeTotal: get(m, "HugePages_Total"), HugeFree: get(m, "HugePages_Free"), HugeSize: get(m, "Hugepagesize"), Pressure: pressure(rootPath(cfg.ProcRoot, "pressure", "memory")), VM: v}
+	s.Coverage = map[string]string{"meminfo": "available", "vmstat": "available", "psi": "unavailable", "numa": "unavailable", "buddy": "unavailable"}
+	if vmErr != nil {
+		s.Coverage["vmstat"] = "unavailable"
+	}
+	if s.Pressure.Available {
+		s.Coverage["psi"] = "available"
+	}
+	if b, err := os.ReadFile(rootPath(cfg.ProcRoot, "sys/kernel/random/boot_id")); err == nil {
+		s.BootID = strings.TrimSpace(string(b))
+	}
 	s.Cache = sum(get(m, "Cached"), get(m, "SReclaimable"))
 	s.Used = sub(s.Total, s.Available)
 	if s.Total == 0 {
@@ -210,7 +239,11 @@ func sample(cfg Config) (Sample, error) {
 		s.Warnings = append(s.Warnings, "MemAvailable unavailable; using approximation")
 	}
 	if cfg.Top > 0 {
-		s.Processes = topProcesses(cfg.ProcRoot, cfg.Top, cfg.PSS)
+		s.Processes = rankedProcesses(cfg.ProcRoot, cfg.Top, cfg.PSS, cfg.Rank)
+		s.Coverage["processes"] = "partial: visible processes only"
+		if s.Processes == nil {
+			s.Coverage["processes"] = "unavailable"
+		}
 	}
 	if s.Pressure.Some10 >= 10 {
 		s.Warnings = append(s.Warnings, "Elevated memory pressure")
@@ -234,10 +267,21 @@ func sample(cfg Config) (Sample, error) {
 	s.Buddy = readBuddy(rootPath(cfg.ProcRoot, "buddyinfo"))
 	if cfg.Cgroup != "" {
 		s.Groups = readGroup(cfg.Cgroup)
+		s.Limits = limitStates(cfg.Cgroup)
+		s.Coverage["cgroup"] = "partial: see limit states"
+	}
+	if len(s.Nodes) > 0 {
+		s.Coverage["numa"] = "available"
+	}
+	if len(s.Buddy) > 0 {
+		s.Coverage["buddy"] = "available"
 	}
 	return s, nil
 }
 func topProcesses(root string, n int, pss bool) []Process {
+	return rankedProcesses(root, n, pss, "rss")
+}
+func rankedProcesses(root string, n int, pss bool, rank string) []Process {
 	entries, e := os.ReadDir(root)
 	if e != nil {
 		return nil
@@ -283,24 +327,33 @@ func topProcesses(root string, n int, pss bool) []Process {
 		if rss == 0 {
 			rss = data["RssAnon"] + data["RssFile"] + data["RssShmem"]
 		}
-		all = append(all, Process{PID: pid, Name: name, RSS: rss, Swap: data["VmSwap"], OOM: oom})
+		start := processStart(root, pid)
+		if start == 0 {
+			continue
+		}
+		x := Process{PID: pid, StartTicks: start, Name: name, RSS: rss, Swap: data["VmSwap"], OOM: oom}
+		if rank == "pss" || rank == "private" {
+			enrich(root, &x)
+			if !x.PSSAvailable {
+				continue
+			}
+		}
+		all = append(all, x)
+		sort.Slice(all, func(i, j int) bool { return rankValue(all[i], rank) > rankValue(all[j], rank) })
+		if len(all) > n {
+			all = all[:n]
+		}
 	}
-	sort.Slice(all, func(i, j int) bool { return all[i].RSS > all[j].RSS })
+	sort.Slice(all, func(i, j int) bool { return rankValue(all[i], rank) > rankValue(all[j], rank) })
 	if len(all) > n {
 		all = all[:n]
 	}
-	if pss {
+	if pss && rank != "pss" && rank != "private" {
 		for i := range all {
-			m, e := readMap(rootPath(root, strconv.Itoa(all[i].PID), "smaps_rollup"), 1024)
-			if e == nil {
-				if v, ok := m["Pss"]; ok {
-					all[i].PSS = v
-					all[i].PSSAvailable = true
-					all[i].Private = sum(m["Private_Clean"], m["Private_Dirty"], m["Private_Hugetlb"])
-				}
-			}
+			enrich(root, &all[i])
 		}
 	}
+
 	return all
 }
 func (h *History) push(s Sample) {
@@ -413,10 +466,16 @@ func rate(current, prev uint64, elapsed float64) float64 {
 }
 func deltas(cur, prev Sample) []Delta {
 	elapsed := cur.At.Sub(prev.At).Seconds()
-	if prev.At.IsZero() || elapsed <= 0 {
+	if prev.At.IsZero() || elapsed <= 0 || (cur.BootID != prev.BootID) {
 		return nil
 	}
 	keys := []string{"pgfault", "pgmajfault", "pswpin", "pswpout", "pgscan_kswapd", "pgscan_direct", "pgsteal_kswapd", "pgsteal_direct", "allocstall", "oom_kill", "compact_stall", "pgactivate", "pgdeactivate", "workingset_refault_file", "workingset_refault_anon"}
+	for k := range cur.VM {
+		if strings.HasPrefix(k, "allocstall_") || strings.HasPrefix(k, "compact_fail") || strings.HasPrefix(k, "compact_success") {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
 	out := make([]Delta, 0, len(keys))
 	for _, k := range keys {
 		if _, ok := cur.VM[k]; !ok {
@@ -451,7 +510,7 @@ func render(w io.Writer, s Sample, prev Sample, h History, cfg Config, frame int
 	if !cfg.Plain && !cfg.Once {
 		fmt.Fprint(w, "\x1b[H\x1b[2J")
 	}
-	fmt.Fprintf(w, "%s%s  M E M O R Y   A T L A S  /  LUNAR%s  %s  frame %d  interval %s\n", p.Bold, p.Purple, p.Reset, s.At.Format("2006-01-02 15:04:05"), frame, cfg.Interval)
+	fmt.Fprintf(w, "%s%s  M E M O R Y   A T L A S  /  LUNAR 3.0%s  %s  frame %d  interval %s\n", p.Bold, p.Purple, p.Reset, s.At.Format("2006-01-02 15:04:05"), frame, cfg.Interval)
 	fmt.Fprintf(w, "%s  Linux memory observatory  |  /proc/meminfo + vmstat + PSI%s\n\n", p.Dim, p.Reset)
 	fmt.Fprintln(w, line("PHYSICAL MEMORY", width, p))
 	fmt.Fprintln(w, row("Used (estimated)", s.Used, s.Total, bw, p.Red, p))
@@ -490,9 +549,13 @@ func render(w io.Writer, s Sample, prev Sample, h History, cfg Config, frame int
 	fmt.Fprintln(w, line("MEMORY PRESSURE", width, p))
 	if s.Pressure.Available {
 		fmt.Fprintf(w, "  Some stalls: 10s %6.2f%% | 60s %6.2f%% | 300s %6.2f%%\n", s.Pressure.Some10, s.Pressure.Some60, s.Pressure.Some300)
-		fmt.Fprintf(w, "  Full stalls: 10s %6.2f%% | 60s %6.2f%% | 300s %6.2f%%\n", s.Pressure.Full10, s.Pressure.Full60, s.Pressure.Full300)
+		if s.Pressure.FullAvailable {
+			fmt.Fprintf(w, "  Full stalls: 10s %6.2f%% | 60s %6.2f%% | 300s %6.2f%%\n", s.Pressure.Full10, s.Pressure.Full60, s.Pressure.Full300)
+		} else {
+			fmt.Fprintln(w, "  Full stalls unavailable")
+		}
 		fmt.Fprintf(w, "  PSI trend: %s\n", spark(h.PSI, width-20))
-		if !prev.At.IsZero() && prev.Pressure.Available {
+		if !prev.At.IsZero() && prev.Pressure.Available && s.Pressure.FullAvailable && prev.Pressure.FullAvailable && s.BootID == prev.BootID {
 			secs := s.At.Sub(prev.At).Seconds()
 			fmt.Fprintf(w, "  Stall time rates: some %.2f ms/s  full %.2f ms/s\n", rate(s.Pressure.SomeTotal, prev.Pressure.SomeTotal, secs)/1000, rate(s.Pressure.FullTotal, prev.Pressure.FullTotal, secs)/1000)
 		}
@@ -515,7 +578,7 @@ func render(w io.Writer, s Sample, prev Sample, h History, cfg Config, frame int
 	}
 	fmt.Fprintln(w)
 	if cfg.Top > 0 {
-		fmt.Fprintln(w, line("TOP RESIDENT PROCESSES", width, p))
+		fmt.Fprintln(w, line("TOP PROCESSES / "+strings.ToUpper(cfg.Rank)+"", width, p))
 		fmt.Fprintf(w, "  %-7s %-25s %12s %12s %7s\n", "PID", "NAME", "RSS", "SWAP", "OOM")
 		for _, x := range s.Processes {
 			n := []rune(x.Name)
@@ -563,7 +626,13 @@ func main() {
 	flag.StringVar(&cfg.SysRoot, "sys", "/sys", "sysfs root")
 	flag.StringVar(&cfg.Cgroup, "cgroup", "", "cgroup v2 directory to inspect")
 	flag.BoolVar(&cfg.PSS, "pss", false, "read smaps_rollup for top RSS processes")
+	flag.StringVar(&cfg.Rank, "rank", "rss", "process ranking: rss, swap, pss, private")
 	flag.Parse()
+	if cfg.Rank != "rss" && cfg.Rank != "swap" && cfg.Rank != "pss" && cfg.Rank != "private" {
+		fmt.Fprintln(os.Stderr, "invalid rank")
+		os.Exit(2)
+	}
+	autoWidth := cfg.Width == 0
 	if cfg.Width == 0 {
 		cfg.Width = terminalWidth()
 	}
@@ -625,11 +694,14 @@ func main() {
 	frame := 1
 	for {
 		if cfg.JSON {
-			b, e := json.Marshal(s)
-			if e == nil {
-				fmt.Println(string(b))
+			if err := json.NewEncoder(os.Stdout).Encode(s); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
 			}
 		} else {
+			if autoWidth {
+				cfg.Width = terminalWidth()
+			}
 			render(os.Stdout, s, prev, h, cfg, frame)
 		}
 		select {
@@ -640,7 +712,10 @@ func main() {
 			s, e = sample(cfg)
 			if e != nil {
 				fmt.Fprintln(os.Stderr, "memory-atlas:", e)
-				return
+				if !cfg.Plain {
+					fmt.Print("\x1b[?25h\x1b[0m\n")
+				}
+				os.Exit(1)
 			}
 			h.push(s)
 			frame++
@@ -799,7 +874,7 @@ func renderDetails(w io.Writer, s Sample, cfg Config, p Palette, width int) {
 		}
 		fmt.Fprintln(w, "  Orders represent blocks of 2^order base pages, not bytes.")
 	}
-	if cfg.PSS {
+	if cfg.PSS || cfg.Rank == "pss" || cfg.Rank == "private" {
 		fmt.Fprintln(w, line("PROCESS PROPORTIONAL MEMORY", width, p))
 		for _, x := range s.Processes {
 			if x.PSSAvailable {
@@ -819,9 +894,96 @@ func renderDetails(w io.Writer, s Sample, cfg Config, p Palette, width int) {
 				}
 				fmt.Fprintf(w, "  %-25s %14s\n", k, value)
 			} else {
-				fmt.Fprintf(w, "  %-25s %14s\n", k, "unavailable/max")
+				fmt.Fprintf(w, "  %-25s %14s\n", k, s.Limits[k])
 			}
 		}
 	}
+	renderIntelligence(w, s, p, width)
 	fmt.Fprintln(w, "  Memory categories overlap; do not sum them.")
+}
+
+// processStart reads field 22 of proc stat, after the parenthesized comm.
+func processStart(root string, pid int) uint64 {
+	b, err := os.ReadFile(rootPath(root, strconv.Itoa(pid), "stat"))
+	if err != nil {
+		return 0
+	}
+	end := strings.LastIndexByte(string(b), ')')
+	if end < 0 {
+		return 0
+	}
+	fields := strings.Fields(string(b[end+1:]))
+	if len(fields) < 20 {
+		return 0
+	}
+	n, _ := strconv.ParseUint(fields[19], 10, 64)
+	return n
+}
+func enrich(root string, x *Process) {
+	m, err := readMap(rootPath(root, strconv.Itoa(x.PID), "smaps_rollup"), 1024)
+	if err != nil || processStart(root, x.PID) != x.StartTicks {
+		return
+	}
+	if v, ok := m["Pss"]; ok {
+		x.PSS = v
+		x.PSSAvailable = true
+		x.Private = sum(m["Private_Clean"], m["Private_Dirty"], m["Private_Hugetlb"])
+	}
+}
+func rankValue(x Process, rank string) uint64 {
+	switch rank {
+	case "swap":
+		return x.Swap
+	case "pss":
+		return x.PSS
+	case "private":
+		return x.Private
+	default:
+		return x.RSS
+	}
+}
+func limitStates(path string) map[string]string {
+	out := map[string]string{}
+	for _, k := range []string{"memory.current", "memory.peak", "memory.max", "memory.high", "memory.swap.current", "memory.swap.max", "memory.events.oom", "memory.events.oom_kill", "memory.events.high"} {
+		out[k] = "unavailable"
+		b, e := os.ReadFile(filepath.Join(path, k))
+		if e != nil {
+			continue
+		}
+		v := strings.TrimSpace(string(b))
+		if v == "max" {
+			out[k] = "unlimited"
+		} else if _, e := strconv.ParseUint(v, 10, 64); e == nil {
+			out[k] = "finite"
+		}
+	}
+	return out
+}
+
+// renderIntelligence summarizes availability and allocator capacity without
+// treating high-order block scarcity as a definitive fragmentation diagnosis.
+func renderIntelligence(w io.Writer, s Sample, p Palette, width int) {
+	fmt.Fprintln(w, line("LUNAR INTELLIGENCE", width, p))
+	keys := make([]string, 0, len(s.Coverage))
+	for k := range s.Coverage {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		fmt.Fprintf(w, "  %-16s %s\n", k, s.Coverage[k])
+	}
+	for _, b := range s.Buddy {
+		var high uint64
+		for i, n := range b.Orders {
+			if i >= 4 {
+				high += n
+			}
+		}
+		fmt.Fprintf(w, "  Node %d / %s: %d free blocks of order >= 4\n", b.Node, b.Zone, high)
+	}
+	if current, ok := s.Groups["memory.current"]; ok {
+		if limit, ok := s.Groups["memory.max"]; ok && limit > 0 {
+			fmt.Fprintf(w, "  Cgroup memory.max utilization: %.1f%%\n", percent(current, limit))
+		}
+	}
 }
